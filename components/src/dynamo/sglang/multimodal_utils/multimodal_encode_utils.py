@@ -220,6 +220,21 @@ def get_qwen_image_features(
                 else vision_encoder_cpu.get_image_features(pixel)  # type: ignore
             )
 
+    def _as_tuple(out: Any) -> tuple[torch.Tensor, ...]:
+        if isinstance(out, tuple):
+            return out
+        if isinstance(out, list):
+            return tuple(out)
+        if isinstance(out, torch.Tensor):
+            return (out,)
+        raise TypeError(f"Unexpected encoder output type: {type(out)}")
+
+    def _module_device(module: torch.nn.Module) -> torch.device:
+        try:
+            return next(module.parameters()).device
+        except StopIteration:
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
     patches_per_image = [math.prod(g_thw) for g_thw in grid_thw]
     logger.debug(f"Patches per image: {patches_per_image}")
     cum_patches_per_image = [0, *itertools.accumulate(patches_per_image)]
@@ -274,10 +289,39 @@ def get_qwen_image_features(
 
     gpu_done.synchronize()
     cpu_out = future.result()
+    logger.debug(f"GPU output shape: {gpu_out}")
+    logger.debug(f"CPU output shape: {cpu_out}")
 
     #for i in range(len(cpu_out)):
     #    assert torch.allclose(cpu_out[i], gpu_out[i].cpu(), atol=1e-3, rtol=1e-3), "CPU and GPU outputs do not match"
-    return gpu_out
+
+    # Merge CPU/GPU results back to original image order.
+    # Full-GPU path returns a tuple of length num_images, each element is [num_patches_i, hidden].
+    gpu_out_t = _as_tuple(gpu_out)
+    cpu_out_t = _as_tuple(cpu_out)
+
+    num_images = len(grid_thw)
+    merged_out_list: list[torch.Tensor | None] = [None] * num_images
+
+    for local_pos, img_idx in enumerate(image_idxs_local_0):
+        merged_out_list[img_idx] = gpu_out_t[local_pos]
+
+    target_device = _module_device(vision_encoder_gpu)
+    target_dtype = (
+        gpu_out_t[0].dtype
+        if len(gpu_out_t) > 0
+        else (cpu_out_t[0].dtype if len(cpu_out_t) > 0 else torch.float16)
+    )
+    for local_pos, img_idx in enumerate(image_idxs_local_1):
+        merged_out_list[img_idx] = cpu_out_t[local_pos].to(
+            device=target_device, dtype=target_dtype, non_blocking=True
+        )
+
+    if any(v is None for v in merged_out_list):
+        missing = [i for i, v in enumerate(merged_out_list) if v is None]
+        raise RuntimeError(f"Missing image features for indices: {missing}")
+
+    return tuple(merged_out_list)  # type: ignore[return-value]
 
 
 

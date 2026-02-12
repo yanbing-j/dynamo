@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import itertools
 import logging
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -8,6 +9,8 @@ from typing import Any, Dict, Optional
 import torch
 from concurrent.futures import ThreadPoolExecutor
 import copy
+import math
+# from sglang.srt.mm_utils import get_dp_encoder_lb_assignment
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +101,75 @@ def is_model_supported(model_name: str, supported_model: str) -> bool:
     return False
 
 
+def get_dp_encoder_lb_assignment(
+    sizes: list[int],
+    num_gpus: int = 2,
+) -> tuple[list[int], list[int], list[int]]:
+    """
+    Generate load balancing assignment and metadata
+    for distributing data across GPUs.
+    The load is determined by the total image sizes,
+    not the number of images.
+
+    Args:
+        sizes: The size of each image
+        num_gpus: Number of GPUs to balance across
+
+    Returns:
+        shuffle_indices:
+            Indices to reorder data for balanced loading
+        gpu_sample_counts:
+            Number of samples assigned to each GPU
+        grouped_sizes_per_gpu:
+            Total size assigned to each GPU
+
+    Example:
+        ```
+        sizes = [1000, 100, 200, 50]
+        num_gpus = 2
+        ```
+
+    """
+
+    n_samples = len(sizes)
+
+    # Handle edge cases
+    if n_samples == 0:
+        return [], [0] * num_gpus, [0] * num_gpus
+
+    # Use greedy algorithm - balance by total size, not sample count
+    gpu_assignments = [list[int]() for _ in range(num_gpus)]
+    gpu_loads = [0] * num_gpus  # This tracks total SIZE, not sample count
+
+    # Sort indices by size (largest first for better load balancing)
+    # sizes = [1000, 100, 200, 50]
+    # large_to_small_indices = [0, 2, 1, 3]
+    large_to_small_indices = sorted(
+        range(n_samples), key=lambda i: sizes[i], reverse=True
+    )
+
+    for idx in large_to_small_indices:
+        # Find GPU with minimum current load (by total size)
+        min_gpu = min(range(num_gpus), key=lambda i: gpu_loads[i])
+        gpu_assignments[min_gpu].append(idx)
+        gpu_loads[min_gpu] += sizes[idx]
+
+    # Create shuffle indices and counts
+    shuffle_indices = list[int]()
+    gpu_sample_counts = list[int]()
+    for gpu_id in range(num_gpus):
+        # GPU_0 = [1000] = [0]
+        # GPU_1 = [200, 100, 50] = [2, 1, 3]
+        # shuffle_indices = [0, 2, 1, 3]
+        shuffle_indices.extend(gpu_assignments[gpu_id])
+        # GPU_0 = [1]
+        # GPU_1 = [3]
+        # gpu_sample_counts = [1, 3]
+        gpu_sample_counts.append(len(gpu_assignments[gpu_id]))
+
+    return (shuffle_indices, gpu_sample_counts, gpu_loads)
+
+
 def get_qwen_image_features(
     vision_encoder: torch.nn.Module, image_embeds: Dict[str, Any]
 ) -> torch.Tensor:
@@ -148,12 +220,61 @@ def get_qwen_image_features(
                 else vision_encoder_cpu.get_image_features(pixel)  # type: ignore
             )
 
-    gpu_out, gpu_done = run_gpu(vision_encoder_gpu, pixel_values, grid_thw)
+    patches_per_image = [math.prod(g_thw) for g_thw in grid_thw]
+    logger.debug(f"Patches per image: {patches_per_image}")
+    cum_patches_per_image = [0, *itertools.accumulate(patches_per_image)]
+    logger.debug(f"Cumulative patches per image: {cum_patches_per_image}")
+
+    (image_to_tp_rank, gpu_sample_counts, grouped_pixel_values_len) = (
+        get_dp_encoder_lb_assignment(patches_per_image, 2)
+    )
+    logger.debug(f"Image to TP rank assignment: {image_to_tp_rank}")
+    logger.debug(f"GPU sample counts: {gpu_sample_counts}")
+    logger.debug(f"Grouped pixel values length per GPU: {grouped_pixel_values_len}")
+
+    cum_gpu_sample_counts = [0, *itertools.accumulate(gpu_sample_counts)]
+    logger.debug(f"Cumulative GPU sample counts: {cum_gpu_sample_counts}")
+
+    image_idxs_local_0 = image_to_tp_rank[
+        cum_gpu_sample_counts[0] : cum_gpu_sample_counts[1]
+    ]
+    image_idxs_local_1 = image_to_tp_rank[
+        cum_gpu_sample_counts[1] : cum_gpu_sample_counts[2]
+    ]
+    logger.debug(f"Local image indices for GPU 0: {image_idxs_local_0}")
+    logger.debug(f"Local image indices for GPU 1: {image_idxs_local_1}")
+
+    if len(image_idxs_local_0) > 0:
+        pixel_values_local_0 = torch.cat(
+            [
+                pixel_values[cum_patches_per_image[i] : cum_patches_per_image[i + 1]]
+                for i in image_idxs_local_0
+            ]
+        )
+    if len(image_idxs_local_1) > 0:
+        pixel_values_local_1 = torch.cat(
+            [
+                pixel_values[cum_patches_per_image[i] : cum_patches_per_image[i + 1]]
+                for i in image_idxs_local_1
+            ]
+        )
+    logger.debug(f"Pixel values local to GPU 0 shape: {pixel_values_local_0.shape if len(image_idxs_local_0) > 0 else 'N/A'}")
+    logger.debug(f"Pixel values local to GPU 1 shape: {pixel_values_local_1.shape if len(image_idxs_local_1) > 0 else 'N/A'}")
+
+    local_grid_thw_list_0 = [grid_thw[i] for i in image_idxs_local_0]
+    local_grid_thw_list_1 = [grid_thw[i] for i in image_idxs_local_1]
+    local_grid_thw_list_0 = torch.stack(local_grid_thw_list_0, dim=0)
+    local_grid_thw_list_1 = torch.stack(local_grid_thw_list_1, dim=0)
+    logger.debug(f"Grid thw local to GPU 0: {local_grid_thw_list_0}")
+    logger.debug(f"Grid thw local to GPU 1: {local_grid_thw_list_1}")
+
+    gpu_out, gpu_done = run_gpu(vision_encoder_gpu, pixel_values_local_0, local_grid_thw_list_0)
     with ThreadPoolExecutor(max_workers=1) as ex:
-        future = ex.submit(run_cpu, vision_encoder_cpu, pixel_values, grid_thw)
+        future = ex.submit(run_cpu, vision_encoder_cpu, pixel_values_local_1, local_grid_thw_list_1)
 
     gpu_done.synchronize()
     cpu_out = future.result()
+
     #for i in range(len(cpu_out)):
     #    assert torch.allclose(cpu_out[i], gpu_out[i].cpu(), atol=1e-3, rtol=1e-3), "CPU and GPU outputs do not match"
     return gpu_out

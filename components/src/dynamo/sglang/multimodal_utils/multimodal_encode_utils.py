@@ -6,6 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 import torch
+from concurrent.futures import ThreadPoolExecutor
+import copy
 
 logger = logging.getLogger(__name__)
 
@@ -112,20 +114,50 @@ def get_qwen_image_features(
     Raises:
         ValueError: If grid_thw is not provided for Qwen model
     """
-    pixel_values = image_embeds["pixel_values"].to(vision_encoder.device)
-
+    vision_encoder_gpu = vision_encoder
+    vision_encoder_cpu = copy.deepcopy(vision_encoder).to("cpu")
+    pixel_values = image_embeds["pixel_values"]
     grid_thw = image_embeds.get("image_grid_thw", None)
     if grid_thw is not None:
-        grid_thw = grid_thw.to(vision_encoder.device)
         logger.debug(f"Qwen grid_thw shape: {grid_thw.shape}")
     else:
         raise ValueError("grid_thw is not provided")
 
-    return (
-        vision_encoder.get_image_features(pixel_values, grid_thw)  # type: ignore
-        if grid_thw is not None
-        else vision_encoder.get_image_features(pixel_values)  # type: ignore
-    )
+    def run_gpu(vision_encoder_gpu, pixel_values, grid_thw):
+        stream = torch.cuda.Stream()
+        done = torch.cuda.Event(enable_timing=False)
+
+        with torch.inference_mode(), torch.cuda.stream(stream):
+            pixel = pixel_values.to("cuda", non_blocking=True)
+            grid  = grid_thw.to("cuda", non_blocking=True)
+
+            out = (vision_encoder_gpu.get_image_features(pixel, grid) # type: ignore
+                    if grid_thw is not None else vision_encoder_gpu.get_image_features(pixel)  # type: ignore
+                    )
+            done.record(stream)
+
+        return out, done
+
+    def run_cpu(vision_encoder_cpu, pixel_values, grid_thw):
+        with torch.inference_mode():
+            pixel = pixel_values.to("cpu")
+            grid  = grid_thw.to("cpu")
+            return (
+                vision_encoder_cpu.get_image_features(pixel, grid)  # type: ignore
+                if grid_thw is not None
+                else vision_encoder_cpu.get_image_features(pixel)  # type: ignore
+            )
+
+    gpu_out, gpu_done = run_gpu(vision_encoder_gpu, pixel_values, grid_thw)
+    with ThreadPoolExecutor(max_workers=1) as ex:
+        future = ex.submit(run_cpu, vision_encoder_cpu, pixel_values, grid_thw)
+
+    gpu_done.synchronize()
+    cpu_out = future.result()
+    #for i in range(len(cpu_out)):
+    #    assert torch.allclose(cpu_out[i], gpu_out[i].cpu(), atol=1e-3, rtol=1e-3), "CPU and GPU outputs do not match"
+    return gpu_out
+
 
 
 def encode_image_embeddings(
